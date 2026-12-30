@@ -25,6 +25,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -78,7 +79,7 @@ RECOMMENDED_ALERT_RULES: List[Dict[str, Any]] = [
     },
     {
         "name": "HighMemoryUsage",
-        "expr": "process_resident_memory_bytes / process_resident_memory_bytes > 0.9",
+        "expr": "process_resident_memory_bytes / machine_memory_bytes > 0.9",
         "duration": "10m",
         "severity": "warning",
         "summary": "High memory usage on {{$labels.instance}}",
@@ -151,6 +152,20 @@ RECOMMENDED_RECORDING_RULES: List[Dict[str, Any]] = [
     {"name": "service:uptime:days", "expr": "time() - process_start_time_seconds{job=~'.+'}"},
 ]
 
+SELF_DIVIDING_EXPR_RE = re.compile(
+    r"\b([A-Za-z_:][A-Za-z0-9_:]*(?:\{[^}]*\})?)\s*/\s*\1(?![A-Za-z0-9_:])"
+)
+
+
+def validate_alert_expressions(rules: List[Dict[str, Any]]) -> List[str]:
+    errors: List[str] = []
+    for rule in rules:
+        name = str(rule.get("name", "<unnamed>"))
+        expr = str(rule.get("expr", ""))
+        if SELF_DIVIDING_EXPR_RE.search(expr):
+            errors.append(f"{name}: expression divides a metric by itself: {expr}")
+    return errors
+
 
 def http_request(method: str, url: str, data: Any = None,
                  headers: Optional[Dict[str, str]] = None) -> Any:
@@ -200,6 +215,12 @@ def check_alertmanager(url: str) -> bool:
 def upload_prometheus_rules(rules: List[Dict[str, Any]],
                             prometheus_url: str,
                             dry_run: bool = False) -> bool:
+    validation_errors = validate_alert_expressions(rules)
+    if validation_errors:
+        for error in validation_errors:
+            print(f"Invalid alert rule: {error}", file=sys.stderr)
+        return False
+
     rules_file = "/etc/prometheus/rules/tent_rules.yml"
     print(f"{'Would upload' if dry_run else 'Uploading'} {len(rules)} rules to {prometheus_url}")
 
@@ -414,13 +435,15 @@ def main():
                 args.alertmanager_url, args.slack_webhook,
                 args.pagerduty_key, args.dry_run)
 
-        upload_prometheus_rules(RECOMMENDED_ALERT_RULES, args.prometheus_url, args.dry_run)
+        if not upload_prometheus_rules(RECOMMENDED_ALERT_RULES, args.prometheus_url, args.dry_run):
+            return 1
         print("Monitoring initialization complete")
         return 0
 
     if args.alerts:
-        upload_prometheus_rules(RECOMMENDED_ALERT_RULES, args.prometheus_url, args.dry_run)
-        return 0
+        return 0 if upload_prometheus_rules(
+            RECOMMENDED_ALERT_RULES, args.prometheus_url, args.dry_run
+        ) else 1
 
     if args.backup:
         return 0 if backup_monitoring_config(
@@ -429,6 +452,12 @@ def main():
 
     if args.validate:
         print("Validating monitoring configuration...")
+        expression_errors = validate_alert_expressions(RECOMMENDED_ALERT_RULES)
+        if expression_errors:
+            for error in expression_errors:
+                print(f"  {error}", file=sys.stderr)
+            return 1
+
         configs_to_check = [
             args.prometheus_url,
             args.alertmanager_url,
